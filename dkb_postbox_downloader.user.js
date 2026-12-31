@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DKB Postbox Downloader
 // @namespace    https://github.com/norschel/DKB-Postbox-Downloader
-// @version      1.2.0
+// @version      1.3.0
 // @description  Lädt Dokumente aus dem DKB-Postfach herunter. Mit Filter, ZIP-Export, Dark-Mode, i18n, Dry-Run und „nur neue seit letztem Lauf".
 // @description:en Downloads documents from the DKB online banking inbox. With filters, ZIP export, dark mode, i18n, dry run and "only new since last run".
 // @author       norschel
