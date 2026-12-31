@@ -1,7 +1,7 @@
 {
   "name": "dkb-postbox-downloader",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Tooling-Konfiguration (Linter/Formatter) für das DKB-Postbox-Downloader-Userscript.",
   "scripts": {
     "lint": "eslint \"*.js\"",

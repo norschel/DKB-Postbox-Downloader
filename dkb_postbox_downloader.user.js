@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DKB Postbox Downloader
 // @namespace    https://github.com/norschel/DKB-Postbox-Downloader
-// @version      1.2.0
+// @version      1.3.0
 // @description  Lädt Dokumente aus dem DKB-Postfach herunter. Mit Filter, ZIP-Export, Dark-Mode, i18n, Dry-Run und „nur neue seit letztem Lauf".
 // @description:en Downloads documents from the DKB online banking inbox. With filters, ZIP export, dark mode, i18n, dry run and "only new since last run".
 // @author       norschel
@@ -98,6 +98,21 @@
         options: 'Optionen',
         onlyNew: 'Nur neue Dokumente seit letztem Lauf',
         onlyNewHelp: 'Überspringt Dokumente, die bereits in einem früheren Lauf heruntergeladen wurden.',
+        onlyUnread: 'Nur ungelesene Dokumente',
+        onlyUnreadHelp:
+          'Nutzt den Lesestatus der DKB. Legacy-Quellen kennen keinen Lesestatus und werden dabei übersprungen.',
+        markRead: 'Nach dem Download als gelesen markieren',
+        markReadHelp: 'Ändert am Ende des Laufs den Lesestatus im DKB-Postfach.',
+        confirmMarkRead: 'Vor dem Markieren nachfragen',
+        confirmMarkReadHelp:
+          'Empfohlen: Das Script erkennt nicht, ob der Browser Downloads blockiert hat.',
+        markReadQuestion: (n) =>
+          `Sind alle Dateien angekommen? ${n} Dokument(e) als gelesen markieren?`,
+        markReadYes: 'Ja, markieren',
+        markReadNo: 'Nein',
+        markReadDeclined: 'Es wurde nichts als gelesen markiert.',
+        markReadProgress: 'Markiere als gelesen …',
+        markReadDone: (n, total) => `Als gelesen markiert: ${n} von ${total}.`,
         dryRun: 'Trockenlauf (Dry Run)',
         dryRunHelp: 'Listet auf, was heruntergeladen würde, ohne tatsächlich Dateien zu speichern.',
         zipMode: 'Als ZIP herunterladen',
@@ -158,6 +173,20 @@
         options: 'Options',
         onlyNew: 'Only new documents since last run',
         onlyNewHelp: 'Skips documents that were already downloaded in a previous run.',
+        onlyUnread: 'Only unread documents',
+        onlyUnreadHelp:
+          'Uses the read status stored by DKB. Legacy sources have no read status and are skipped.',
+        markRead: 'Mark as read after download',
+        markReadHelp: 'Changes the read status in your DKB inbox at the end of the run.',
+        confirmMarkRead: 'Ask before marking as read',
+        confirmMarkReadHelp:
+          'Recommended: the script cannot detect whether the browser blocked downloads.',
+        markReadQuestion: (n) => `Did all files arrive? Mark ${n} document(s) as read?`,
+        markReadYes: 'Yes, mark as read',
+        markReadNo: 'No',
+        markReadDeclined: 'Nothing was marked as read.',
+        markReadProgress: 'Marking as read …',
+        markReadDone: (n, total) => `Marked as read: ${n} of ${total}.`,
         dryRun: 'Dry run',
         dryRunHelp: 'Lists what would be downloaded without actually saving files.',
         zipMode: 'Download as ZIP',
@@ -576,6 +605,17 @@
     .dkbdl-pause-btn:hover { background: #ffe0b2; }
     .dkbdl-cancel-btn { background: #fce4e4; color: #c62828; border: 1px solid #ef9a9a; }
     .dkbdl-cancel-btn:hover { background: #ffcdd2; }
+    .dkbdl-suboption { margin-left: 23px; }
+    .dkbdl-confirm { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+    .dkbdl-confirm-text { flex: 1 1 100%; font-size: 13px; font-weight: 600; }
+    .dkbdl-confirm-btn {
+      flex: 1; border-radius: 8px; padding: 9px 10px; font-size: 13px;
+      cursor: pointer; font-family: inherit; font-weight: 600;
+      background: #eceff1; color: #37474f; border: 1px solid #b0bec5;
+    }
+    .dkbdl-confirm-btn.dkbdl-confirm-yes {
+      background: #2e7d32; color: #fff; border-color: #2e7d32;
+    }
 
     #${TOAST_ID} {
       position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%);
@@ -908,12 +948,32 @@
       return new Blob([bytes], { type: contentType });
     }
 
+    /** Marks a message as read. This is the only write request of this script. */
+    async function markMessageAsRead(messageId, signal) {
+      const headers = {
+        Accept: 'application/vnd.api+json',
+        'Content-Type': 'application/vnd.api+json',
+        'application-name': 'web-banking',
+      };
+      const xsrfCookie = document.cookie.match(/(?:^|;\s*)__Host-xsrf=([^;]+)/);
+      if (xsrfCookie) headers['x-xsrf-token'] = decodeURIComponent(xsrfCookie[1]);
+      const resp = await fetch(`${BASE_URL}/messages/${encodeURIComponent(messageId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ data: { attributes: { read: true }, type: 'message' } }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    }
+
     return {
       fetchMessages,
       fetchDocuments,
       fetchAllLegacyFolderFiles,
       fetchLegacyDocumentList,
       fetchLegacyDocumentBlob,
+      markMessageAsRead,
     };
   })();
 
@@ -986,6 +1046,13 @@
       return !persistedIds.has(id);
     }
 
+    // Without a message the read status is unknown (always the case for legacy documents),
+    // so these documents never match.
+    function matchesReadFilter(msgAttrs) {
+      if (!config.onlyUnread) return true;
+      return !!msgAttrs && msgAttrs.read !== true;
+    }
+
     for (const { doc, fromArchive } of allDocuments) {
       const docAttrs = doc.attributes || {};
       const msgAttrs = msgMap[doc.id] || {};
@@ -996,7 +1063,8 @@
 
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(doc.id);
+        || !notSkippedByHistory(doc.id)
+        || !matchesReadFilter(msgMap[doc.id]);
 
       const fname = buildFilename(docAttrs);
       const prefix = isArchived ? `Archiv_${category}` : category;
@@ -1012,6 +1080,7 @@
         category,
         docAttrs,
         docLink,
+        isRead: msgAttrs.read === true,
       });
     }
 
@@ -1027,7 +1096,8 @@
       }
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(doc.id);
+        || !notSkippedByHistory(doc.id)
+        || !matchesReadFilter(null);
       items.push({
         kind: 'legacy-doc',
         id: doc.id,
@@ -1052,7 +1122,8 @@
       const category = 'Sonstige';
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(file.id);
+        || !notSkippedByHistory(file.id)
+        || !matchesReadFilter(null);
       items.push({
         kind: 'legacy-folder',
         id: file.id,
@@ -1066,7 +1137,7 @@
     return items;
   }
 
-  async function startDownload(config, signal, pauser) {
+  async function startDownload(config, signal, pauser, askMarkRead) {
     Logger.info(I18n.t('starting'));
 
     const dateInfo =
@@ -1082,6 +1153,7 @@
         config.dryRun ? 'Dry-Run' : null,
         config.zipMode ? 'ZIP' : null,
         config.onlyNew ? 'NurNeu' : null,
+        config.onlyUnread ? 'NurUngelesen' : null,
       ]
         .filter(Boolean)
         .join(', ')}${dateInfo}`
@@ -1128,13 +1200,13 @@
     const allDocuments = [...docMap.values()];
 
     let legacyDocs = [];
-    if (config.includeLegacyDocuments) {
+    if (config.includeLegacyDocuments && !config.onlyUnread) {
       Logger.info('Lade Liste der Legacy-Dokumente …');
       legacyDocs = await Api.fetchLegacyDocumentList(signal);
       Logger.info(`Legacy-Dokumente gefunden: ${legacyDocs.length}`);
     }
     let legacyFiles = [];
-    if (config.includeLegacyFolders) {
+    if (config.includeLegacyFolders && !config.onlyUnread) {
       Logger.info('Lade Legacy-Ordnerarchiv …');
       legacyFiles = await Api.fetchAllLegacyFolderFiles(signal);
       Logger.info(`Legacy-Ordner-Dateien gefunden: ${legacyFiles.length}`);
@@ -1150,6 +1222,13 @@
       persistedIds,
     });
 
+    if (config.onlyUnread) {
+      const unknownCount = allDocuments.filter(({ doc }) => !msgMap[doc.id]).length;
+      if (unknownCount > 0) {
+        Logger.warn(`Lesestatus unbekannt, daher übersprungen: ${unknownCount} Dokument(e).`);
+      }
+    }
+
     const downloadable = candidates.filter((c) => !c.skip);
     const skippedUpfront = candidates.length - downloadable.length;
     Progress.reset(downloadable.length);
@@ -1160,6 +1239,32 @@
     Logger.info(`Geplant: ${downloadable.length} Download(s), übersprungen vorab: ${skippedUpfront}.`);
 
     const newlyDownloadedIds = [];
+    // Marked as read at the end of the run, so that the user can check the files first.
+    const itemsToMark = [];
+
+    async function markItemsAsRead() {
+      if (config.confirmMarkRead && !(await askMarkRead(itemsToMark.length))) {
+        Logger.info(I18n.t('markReadDeclined'));
+        return;
+      }
+      Progress.setStatus(I18n.t('markReadProgress'));
+      let marked = 0;
+      for (const item of itemsToMark) {
+        if (signal?.aborted) break;
+        try {
+          await Api.markMessageAsRead(item.id, signal);
+          marked++;
+        } catch (err) {
+          if (err.name === 'AbortError') break;
+          Logger.warn(`Nicht als gelesen markiert: ${item.fullName} (${err.message})`);
+        }
+      }
+      const result = I18n.t('markReadDone', marked, itemsToMark.length);
+      if (marked === itemsToMark.length) Logger.ok(result);
+      else Logger.warn(result);
+      Progress.setStatus(result);
+    }
+
     const zip = config.zipMode && !config.dryRun ? new JSZip() : null;
 
     async function handleBlob(item, blob) {
@@ -1173,6 +1278,7 @@
         triggerDownload(blob, item.fullName);
         await sleep(300);
       }
+      if (config.markRead && item.kind === 'main' && !item.isRead) itemsToMark.push(item);
       newlyDownloadedIds.push(item.id);
       Progress.tick('ok');
     }
@@ -1214,6 +1320,13 @@
             Progress.tick('failed');
             continue;
           }
+          // An expired session may answer with the HTML login page instead of a document.
+          const expectsHtml = (item.docAttrs.contentType || '').includes('text/html');
+          if (!expectsHtml && (resp.headers.get('content-type') || '').includes('text/html')) {
+            Logger.warn('  ✗ HTML statt Dokument erhalten (Sitzung abgelaufen?) – übersprungen.');
+            Progress.tick('failed');
+            continue;
+          }
           const blob = await resp.blob();
           await handleBlob(item, blob);
         } else {
@@ -1248,7 +1361,12 @@
       : I18n.t('summary', c.ok, c.failed, c.skipped);
     Logger.ok(summary);
     Progress.setStatus(summary);
-    Toast.notify(summary);
+    const willMark = itemsToMark.length > 0 && !signal?.aborted;
+    const willAsk = willMark && config.confirmMarkRead;
+    Toast.notify(
+      willAsk ? `${summary} ${I18n.t('markReadQuestion', itemsToMark.length)}` : summary
+    );
+    if (willMark) await markItemsAsRead();
   }
 
   // ===========================================================================
@@ -1318,6 +1436,20 @@
         </div>
         <div class="dkbdl-help" data-i18n="onlyNewHelp"></div>
         <div class="dkbdl-check-row">
+          <label><input type="checkbox" id="dkbdl-only-unread"> <span data-i18n="onlyUnread"></span></label>
+        </div>
+        <div class="dkbdl-help" data-i18n="onlyUnreadHelp"></div>
+        <div class="dkbdl-check-row">
+          <label><input type="checkbox" id="dkbdl-mark-read"> <span data-i18n="markRead"></span></label>
+        </div>
+        <div class="dkbdl-help" data-i18n="markReadHelp"></div>
+        <div class="dkbdl-suboption">
+          <div class="dkbdl-check-row">
+            <label><input type="checkbox" id="dkbdl-confirm-mark-read"> <span data-i18n="confirmMarkRead"></span></label>
+          </div>
+          <div class="dkbdl-help" data-i18n="confirmMarkReadHelp"></div>
+        </div>
+        <div class="dkbdl-check-row">
           <label><input type="checkbox" id="dkbdl-dry-run"> <span data-i18n="dryRun"></span></label>
         </div>
         <div class="dkbdl-help" data-i18n="dryRunHelp"></div>
@@ -1364,6 +1496,11 @@
         <div id="dkbdl-status" class="dkbdl-status"></div>
       </div>
       <div class="dkbdl-footer">
+        <div class="dkbdl-confirm" id="dkbdl-confirm" role="group" aria-labelledby="dkbdl-confirm-text" style="display:none">
+          <div class="dkbdl-confirm-text" id="dkbdl-confirm-text" role="alert"></div>
+          <button type="button" class="dkbdl-confirm-btn dkbdl-confirm-yes" id="dkbdl-confirm-yes" data-i18n="markReadYes"></button>
+          <button type="button" class="dkbdl-confirm-btn" id="dkbdl-confirm-no" data-i18n="markReadNo"></button>
+        </div>
         <button class="dkbdl-start-btn" id="dkbdl-start-btn"></button>
         <button class="dkbdl-pause-btn" id="dkbdl-pause-btn" style="display:none"></button>
         <button class="dkbdl-cancel-btn" id="dkbdl-cancel-btn" style="display:none"></button>
@@ -1468,6 +1605,25 @@
     onlyNewCb.checked = !!Storage.get('opt.onlyNew', false);
     onlyNewCb.addEventListener('change', () => Storage.set('opt.onlyNew', onlyNewCb.checked));
 
+    const onlyUnreadCb = panel.querySelector('#dkbdl-only-unread');
+    onlyUnreadCb.checked = !!Storage.get('opt.onlyUnread', false);
+    onlyUnreadCb.addEventListener('change', () =>
+      Storage.set('opt.onlyUnread', onlyUnreadCb.checked)
+    );
+
+    const markReadCb = panel.querySelector('#dkbdl-mark-read');
+    markReadCb.checked = !!Storage.get('opt.markRead', false);
+    const confirmMarkReadCb = panel.querySelector('#dkbdl-confirm-mark-read');
+    confirmMarkReadCb.checked = !!Storage.get('opt.confirmMarkRead', true);
+    confirmMarkReadCb.disabled = !markReadCb.checked;
+    confirmMarkReadCb.addEventListener('change', () =>
+      Storage.set('opt.confirmMarkRead', confirmMarkReadCb.checked)
+    );
+    markReadCb.addEventListener('change', () => {
+      Storage.set('opt.markRead', markReadCb.checked);
+      confirmMarkReadCb.disabled = !markReadCb.checked;
+    });
+
     const dryRunCb = panel.querySelector('#dkbdl-dry-run');
     dryRunCb.checked = !!Storage.get('opt.dryRun', false);
     dryRunCb.addEventListener('change', () => Storage.set('opt.dryRun', dryRunCb.checked));
@@ -1511,6 +1667,25 @@
     let abortController = null;
     let pauser = null;
 
+    /** Asks in the panel footer whether to mark documents as read. Resolves to true or false. */
+    function askMarkRead(count) {
+      const box = panel.querySelector('#dkbdl-confirm');
+      return new Promise((resolve) => {
+        const answer = (value) => {
+          box.style.display = 'none';
+          cancelBtn.style.display = '';
+          resolve(value);
+        };
+        panel.querySelector('#dkbdl-confirm-text').textContent = I18n.t('markReadQuestion', count);
+        panel.querySelector('#dkbdl-confirm-yes').onclick = () => answer(true);
+        panel.querySelector('#dkbdl-confirm-no').onclick = () => answer(false);
+        pauseBtn.style.display = 'none';
+        cancelBtn.style.display = 'none';
+        box.style.display = '';
+        panel.classList.add('dkbdl-open');
+      });
+    }
+
     startBtn.addEventListener('click', async () => {
       const config = {
         includeInbox: panel.querySelector('#dkbdl-inbox').checked,
@@ -1520,6 +1695,9 @@
         startDate: panel.querySelector('#dkbdl-start-date').value || '',
         endDate: panel.querySelector('#dkbdl-end-date').value || '',
         onlyNew: onlyNewCb.checked,
+        onlyUnread: onlyUnreadCb.checked,
+        markRead: markReadCb.checked,
+        confirmMarkRead: confirmMarkReadCb.checked,
         dryRun: dryRunCb.checked,
         zipMode: FEATURE_ZIP_ENABLED && zipCb.checked,
         categoryFilter: {
@@ -1556,7 +1734,7 @@
       pauser = new PauseController();
 
       try {
-        await startDownload(config, abortController.signal, pauser);
+        await startDownload(config, abortController.signal, pauser, askMarkRead);
       } catch (err) {
         if (err.name === 'AbortError') {
           Logger.warn(I18n.t('aborted'));
