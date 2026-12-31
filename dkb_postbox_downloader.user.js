@@ -98,6 +98,11 @@
         options: 'Optionen',
         onlyNew: 'Nur neue Dokumente seit letztem Lauf',
         onlyNewHelp: 'Überspringt Dokumente, die bereits in einem früheren Lauf heruntergeladen wurden.',
+        onlyUnread: 'Nur ungelesene Dokumente',
+        onlyUnreadHelp:
+          'Nutzt den Lesestatus der DKB. Legacy-Quellen kennen keinen Lesestatus und werden dabei übersprungen.',
+        markRead: 'Nach dem Download als gelesen markieren',
+        markReadHelp: 'Ändert den Lesestatus im DKB-Postfach.',
         dryRun: 'Trockenlauf (Dry Run)',
         dryRunHelp: 'Listet auf, was heruntergeladen würde, ohne tatsächlich Dateien zu speichern.',
         zipMode: 'Als ZIP herunterladen',
@@ -158,6 +163,11 @@
         options: 'Options',
         onlyNew: 'Only new documents since last run',
         onlyNewHelp: 'Skips documents that were already downloaded in a previous run.',
+        onlyUnread: 'Only unread documents',
+        onlyUnreadHelp:
+          'Uses the read status stored by DKB. Legacy sources have no read status and are skipped.',
+        markRead: 'Mark as read after download',
+        markReadHelp: 'Changes the read status in your DKB inbox.',
         dryRun: 'Dry run',
         dryRunHelp: 'Lists what would be downloaded without actually saving files.',
         zipMode: 'Download as ZIP',
@@ -908,12 +918,32 @@
       return new Blob([bytes], { type: contentType });
     }
 
+    /** Marks a message as read. This is the only write request of this script. */
+    async function markMessageAsRead(messageId, signal) {
+      const headers = {
+        Accept: 'application/vnd.api+json',
+        'Content-Type': 'application/vnd.api+json',
+        'application-name': 'web-banking',
+      };
+      const xsrfCookie = document.cookie.match(/(?:^|;\s*)__Host-xsrf=([^;]+)/);
+      if (xsrfCookie) headers['x-xsrf-token'] = decodeURIComponent(xsrfCookie[1]);
+      const resp = await fetch(`${BASE_URL}/messages/${encodeURIComponent(messageId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ data: { attributes: { read: true }, type: 'message' } }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    }
+
     return {
       fetchMessages,
       fetchDocuments,
       fetchAllLegacyFolderFiles,
       fetchLegacyDocumentList,
       fetchLegacyDocumentBlob,
+      markMessageAsRead,
     };
   })();
 
@@ -986,6 +1016,13 @@
       return !persistedIds.has(id);
     }
 
+    // Without a message the read status is unknown (always the case for legacy documents),
+    // so these documents never match.
+    function matchesReadFilter(msgAttrs) {
+      if (!config.onlyUnread) return true;
+      return !!msgAttrs && msgAttrs.read !== true;
+    }
+
     for (const { doc, fromArchive } of allDocuments) {
       const docAttrs = doc.attributes || {};
       const msgAttrs = msgMap[doc.id] || {};
@@ -996,7 +1033,8 @@
 
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(doc.id);
+        || !notSkippedByHistory(doc.id)
+        || !matchesReadFilter(msgMap[doc.id]);
 
       const fname = buildFilename(docAttrs);
       const prefix = isArchived ? `Archiv_${category}` : category;
@@ -1012,6 +1050,7 @@
         category,
         docAttrs,
         docLink,
+        isRead: msgAttrs.read === true,
       });
     }
 
@@ -1027,7 +1066,8 @@
       }
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(doc.id);
+        || !notSkippedByHistory(doc.id)
+        || !matchesReadFilter(null);
       items.push({
         kind: 'legacy-doc',
         id: doc.id,
@@ -1052,7 +1092,8 @@
       const category = 'Sonstige';
       const skip = !isInDateRange(date, config.startDate, config.endDate)
         || !inSelectedCategories(category)
-        || !notSkippedByHistory(file.id);
+        || !notSkippedByHistory(file.id)
+        || !matchesReadFilter(null);
       items.push({
         kind: 'legacy-folder',
         id: file.id,
@@ -1082,6 +1123,7 @@
         config.dryRun ? 'Dry-Run' : null,
         config.zipMode ? 'ZIP' : null,
         config.onlyNew ? 'NurNeu' : null,
+        config.onlyUnread ? 'NurUngelesen' : null,
       ]
         .filter(Boolean)
         .join(', ')}${dateInfo}`
@@ -1128,13 +1170,13 @@
     const allDocuments = [...docMap.values()];
 
     let legacyDocs = [];
-    if (config.includeLegacyDocuments) {
+    if (config.includeLegacyDocuments && !config.onlyUnread) {
       Logger.info('Lade Liste der Legacy-Dokumente …');
       legacyDocs = await Api.fetchLegacyDocumentList(signal);
       Logger.info(`Legacy-Dokumente gefunden: ${legacyDocs.length}`);
     }
     let legacyFiles = [];
-    if (config.includeLegacyFolders) {
+    if (config.includeLegacyFolders && !config.onlyUnread) {
       Logger.info('Lade Legacy-Ordnerarchiv …');
       legacyFiles = await Api.fetchAllLegacyFolderFiles(signal);
       Logger.info(`Legacy-Ordner-Dateien gefunden: ${legacyFiles.length}`);
@@ -1150,6 +1192,13 @@
       persistedIds,
     });
 
+    if (config.onlyUnread) {
+      const unknownCount = allDocuments.filter(({ doc }) => !msgMap[doc.id]).length;
+      if (unknownCount > 0) {
+        Logger.warn(`Lesestatus unbekannt, daher übersprungen: ${unknownCount} Dokument(e).`);
+      }
+    }
+
     const downloadable = candidates.filter((c) => !c.skip);
     const skippedUpfront = candidates.length - downloadable.length;
     Progress.reset(downloadable.length);
@@ -1160,6 +1209,19 @@
     Logger.info(`Geplant: ${downloadable.length} Download(s), übersprungen vorab: ${skippedUpfront}.`);
 
     const newlyDownloadedIds = [];
+    // In ZIP mode, items are only marked as read once the archive has been saved.
+    const itemsToMarkAfterZip = [];
+
+    async function markItemAsRead(item) {
+      if (!config.markRead || item.kind !== 'main' || item.isRead) return;
+      try {
+        await Api.markMessageAsRead(item.id, signal);
+      } catch (err) {
+        if (err.name === 'AbortError') throw err;
+        Logger.warn(`  Nicht als gelesen markiert: ${err.message}`);
+      }
+    }
+
     const zip = config.zipMode && !config.dryRun ? new JSZip() : null;
 
     async function handleBlob(item, blob) {
@@ -1169,8 +1231,10 @@
       }
       if (zip) {
         zip.file(item.fullName, blob);
+        itemsToMarkAfterZip.push(item);
       } else if (!config.dryRun) {
         triggerDownload(blob, item.fullName);
+        await markItemAsRead(item);
         await sleep(300);
       }
       newlyDownloadedIds.push(item.id);
@@ -1214,6 +1278,13 @@
             Progress.tick('failed');
             continue;
           }
+          // An expired session may answer with the HTML login page instead of a document.
+          const expectsHtml = (item.docAttrs.contentType || '').includes('text/html');
+          if (!expectsHtml && (resp.headers.get('content-type') || '').includes('text/html')) {
+            Logger.warn('  ✗ HTML statt Dokument erhalten (Sitzung abgelaufen?) – übersprungen.');
+            Progress.tick('failed');
+            continue;
+          }
           const blob = await resp.blob();
           await handleBlob(item, blob);
         } else {
@@ -1233,6 +1304,7 @@
       const zipName = `dkb-postbox_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.zip`;
       const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
       triggerDownload(blob, zipName);
+      for (const item of itemsToMarkAfterZip) await markItemAsRead(item);
       Logger.ok(I18n.t('zipReady', zipName));
     }
 
@@ -1317,6 +1389,14 @@
           <label><input type="checkbox" id="dkbdl-only-new"> <span data-i18n="onlyNew"></span></label>
         </div>
         <div class="dkbdl-help" data-i18n="onlyNewHelp"></div>
+        <div class="dkbdl-check-row">
+          <label><input type="checkbox" id="dkbdl-only-unread"> <span data-i18n="onlyUnread"></span></label>
+        </div>
+        <div class="dkbdl-help" data-i18n="onlyUnreadHelp"></div>
+        <div class="dkbdl-check-row">
+          <label><input type="checkbox" id="dkbdl-mark-read"> <span data-i18n="markRead"></span></label>
+        </div>
+        <div class="dkbdl-help" data-i18n="markReadHelp"></div>
         <div class="dkbdl-check-row">
           <label><input type="checkbox" id="dkbdl-dry-run"> <span data-i18n="dryRun"></span></label>
         </div>
@@ -1468,6 +1548,16 @@
     onlyNewCb.checked = !!Storage.get('opt.onlyNew', false);
     onlyNewCb.addEventListener('change', () => Storage.set('opt.onlyNew', onlyNewCb.checked));
 
+    const onlyUnreadCb = panel.querySelector('#dkbdl-only-unread');
+    onlyUnreadCb.checked = !!Storage.get('opt.onlyUnread', false);
+    onlyUnreadCb.addEventListener('change', () =>
+      Storage.set('opt.onlyUnread', onlyUnreadCb.checked)
+    );
+
+    const markReadCb = panel.querySelector('#dkbdl-mark-read');
+    markReadCb.checked = !!Storage.get('opt.markRead', false);
+    markReadCb.addEventListener('change', () => Storage.set('opt.markRead', markReadCb.checked));
+
     const dryRunCb = panel.querySelector('#dkbdl-dry-run');
     dryRunCb.checked = !!Storage.get('opt.dryRun', false);
     dryRunCb.addEventListener('change', () => Storage.set('opt.dryRun', dryRunCb.checked));
@@ -1520,6 +1610,8 @@
         startDate: panel.querySelector('#dkbdl-start-date').value || '',
         endDate: panel.querySelector('#dkbdl-end-date').value || '',
         onlyNew: onlyNewCb.checked,
+        onlyUnread: onlyUnreadCb.checked,
+        markRead: markReadCb.checked,
         dryRun: dryRunCb.checked,
         zipMode: FEATURE_ZIP_ENABLED && zipCb.checked,
         categoryFilter: {
